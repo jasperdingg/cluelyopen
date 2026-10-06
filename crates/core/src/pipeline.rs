@@ -82,6 +82,32 @@ const GAP_RESYNC_MS: f64 = 500.0;
 /// With no audio for this long, the open chunk is flushed (pause, silence on loopback, device loss).
 const IDLE_FLUSH: Duration = Duration::from_millis(700);
 
+/// Transcription this far behind real time gets a warning…
+const LAG_WARN_MS: i64 = 10_000;
+/// …and a follow-up once it has caught back up.
+const LAG_RECOVERED_MS: i64 = 3_000;
+
+/// Tells the user when Whisper can't keep up (e.g. it fell back to the CPU) instead of letting latency drift silently.
+#[derive(Default)]
+struct LagTracker {
+    behind: bool,
+}
+
+impl LagTracker {
+    /// `lag_ms` is how long ago the chunk now being transcribed ended. Returns a message when the state changes.
+    fn observe(&mut self, lag_ms: i64) -> Option<String> {
+        if !self.behind && lag_ms > LAG_WARN_MS {
+            self.behind = true;
+            return Some(format!("Transcription is falling behind by {} s", lag_ms / 1000));
+        }
+        if self.behind && lag_ms < LAG_RECOVERED_MS {
+            self.behind = false;
+            return Some("Transcription caught up".to_string());
+        }
+        None
+    }
+}
+
 /// Turns one source's raw packets into speech chunks. Pure and single-threaded, so it's testable without devices.
 pub struct SourceProcessor {
     resampler: Option<(u32, u16, Resampler)>,
@@ -193,7 +219,7 @@ impl Pipeline {
         let (store, transcriber) = (deps.store, deps.transcriber);
         let worker = std::thread::Builder::new()
             .name("transcribe".into())
-            .spawn(move || transcribe_worker(session_id, chunk_rx, transcriber, store, worker_sink))?;
+            .spawn(move || transcribe_worker(session_id, clock, chunk_rx, transcriber, store, worker_sink))?;
         let warn_forwarder = std::thread::Builder::new().name("capture-warnings".into()).spawn(move || {
             for message in warn_rx {
                 warn_sink.on_warning(&message);
@@ -258,20 +284,27 @@ fn process_source(source: Source, rx: Receiver<RawAudio>, mut detector: Box<dyn 
 
 fn transcribe_worker(
     session_id: i64,
+    clock: SessionClock,
     rx: Receiver<SpeechChunk>,
     transcriber: Arc<Mutex<dyn Transcriber>>,
     store: Arc<Mutex<Store>>,
     sink: Arc<dyn PipelineSink>,
 ) {
     let mut echoes = EchoDeduper::default();
-    for chunk in rx {
+    let mut lag = LagTracker::default();
+    for chunk in rx.iter() {
+        let chunk_ms = (chunk.samples.len() / 16) as i64;
+        let lag_ms = clock.now_ms() - (chunk.start_ms + chunk_ms);
+        if let Some(message) = lag.observe(lag_ms) {
+            sink.on_warning(&message);
+        }
         let started = Instant::now();
         let result = lock(&transcriber).transcribe(&chunk.samples);
-        let chunk_ms = (chunk.samples.len() / 16) as i64;
         log::info!(
-            "transcribed {chunk_ms} ms of {} audio in {} ms",
+            "transcribed {chunk_ms} ms of {} audio in {} ms (queued {lag_ms} ms, {} chunks waiting)",
             chunk.source.as_str(),
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            rx.len()
         );
         let raw = match result {
             Ok(raw) => raw,
@@ -480,6 +513,25 @@ mod tests {
 
     fn speech(source: Source) -> Vec<RawAudio> {
         tone_packets(source, 48_000, 2, &[(0.5, 0.0), (1.0, 0.3), (1.0, 0.0)], 0.0)
+    }
+
+    #[test]
+    fn lag_tracker_warns_once_when_falling_behind() {
+        let mut lag = LagTracker::default();
+        assert_eq!(lag.observe(2_000), None);
+        let warning = lag.observe(12_500).expect("should warn");
+        assert!(warning.contains("falling behind") && warning.contains("12 s"), "{warning}");
+        assert_eq!(lag.observe(20_000), None, "warn only once while behind");
+    }
+
+    #[test]
+    fn lag_tracker_reports_when_it_catches_up() {
+        let mut lag = LagTracker::default();
+        lag.observe(15_000);
+        assert_eq!(lag.observe(5_000), None, "still recovering");
+        let message = lag.observe(1_000).expect("should report recovery");
+        assert!(message.contains("caught up"), "{message}");
+        assert_eq!(lag.observe(500), None);
     }
 
     #[test]
