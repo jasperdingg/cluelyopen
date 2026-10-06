@@ -1,0 +1,28 @@
+[package]
+name = "cluelyopen"
+version = "0.1.0"
+description = "Personal meeting and lecture assistant"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+# The `_lib` suffix keeps the lib name distinct from the bin name (cargo issue 8519 on Windows).
+name = "cluelyopen_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["cuda"]
+cuda = ["cluely-core/cuda"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+cluely-core = { path = "../crates/core" }
+env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-opener = "2"
