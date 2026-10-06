@@ -2,6 +2,7 @@
 
 pub mod filter;
 pub mod models;
+pub mod pipeline;
 pub mod resample;
 pub mod store;
 pub mod transcribe;
