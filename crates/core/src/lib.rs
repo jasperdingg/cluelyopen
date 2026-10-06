@@ -3,6 +3,7 @@
 pub mod filter;
 pub mod resample;
 pub mod store;
+pub mod transcribe;
 pub mod types;
 pub mod vad;
 
