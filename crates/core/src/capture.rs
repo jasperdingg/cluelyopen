@@ -144,13 +144,46 @@ where
             let samples = data.iter().map(|s| f32::from_sample(*s)).collect();
             let _ = tx.send(RawAudio { source, samples, channels, rate, captured_at_ms: clock.now_ms() });
         },
-        move |err: cpal::Error| match err.kind() {
-            cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable => {
+        move |err: cpal::Error| {
+            log::warn!("audio stream error: {err}");
+            if needs_reopen(err.kind()) {
                 invalid.store(true, Ordering::SeqCst);
             }
-            _ => log::warn!("audio stream error: {err}"),
         },
         None,
     )?;
     Ok(stream)
+}
+
+/// cpal's WASAPI capture loop exits after every error except overruns and the
+/// real-time priority warning, so any other error leaves a dead stream that must be reopened.
+fn needs_reopen(kind: cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpal::ErrorKind;
+
+    #[test]
+    fn every_error_that_ends_the_stream_triggers_a_reopen() {
+        for kind in [
+            ErrorKind::StreamInvalidated,
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::BackendError,
+            ErrorKind::DeviceBusy,
+            ErrorKind::HostUnavailable,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            assert!(needs_reopen(kind), "{kind:?} should reopen");
+        }
+    }
+
+    #[test]
+    fn overruns_and_priority_warnings_keep_the_stream() {
+        assert!(!needs_reopen(ErrorKind::Xrun));
+        assert!(!needs_reopen(ErrorKind::RealtimeDenied));
+    }
 }
