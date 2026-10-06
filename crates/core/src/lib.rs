@@ -1,5 +1,6 @@
 //! Core logic for cluelyopen: audio capture, transcription and storage.
 
+pub mod filter;
 pub mod resample;
 pub mod store;
 pub mod types;
