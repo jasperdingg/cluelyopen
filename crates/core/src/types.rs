@@ -91,6 +91,16 @@ pub struct Segment {
     pub text: String,
 }
 
+/// A live, unsaved transcription of a phrase that is still being spoken.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preview {
+    pub session_id: i64,
+    pub source: Source,
+    /// Session time of the phrase's first sample, in milliseconds.
+    pub start_ms: i64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSegment {
     pub session_id: i64,

@@ -1,19 +1,20 @@
 //! Wires capture → resample → VAD chunking (one thread per source) → Whisper → filters → store.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{select, unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 use crate::filter::{is_hallucination, EchoDecision, EchoDeduper, NO_SPEECH_MAX};
 use crate::lock;
 use crate::resample::Resampler;
 use crate::store::Store;
 use crate::transcribe::Transcriber;
-use crate::types::{NewSegment, Segment, Source};
+use crate::types::{NewSegment, Preview, Segment, Source};
 use crate::vad::{Chunker, ChunkerConfig, SpeechChunk, SpeechDetector, FRAME, FRAME_MS};
 
 /// A packet of captured audio in the device's native format (interleaved).
@@ -67,6 +68,8 @@ pub trait PipelineSink: Send + Sync {
     fn on_segment(&self, segment: &Segment);
     fn on_removed(&self, ids: &[i64]);
     fn on_warning(&self, message: &str);
+    /// A live, unsaved transcription of the phrase still being spoken; replaced by `on_segment` when it ends.
+    fn on_preview(&self, preview: &Preview);
 }
 
 pub struct PipelineDeps {
@@ -105,6 +108,77 @@ impl LagTracker {
             return Some("Transcription caught up".to_string());
         }
         None
+    }
+
+    fn is_behind(&self) -> bool {
+        self.behind
+    }
+}
+
+/// One unit of work for the transcription thread.
+enum Job {
+    /// A finished phrase: transcribe, filter, save.
+    Final(SpeechChunk),
+    /// A phrase still being spoken: transcribe and show, never save.
+    Preview(SpeechChunk),
+}
+
+/// Orders transcription work: finished phrases always first, then the newest preview per speaker.
+#[derive(Default)]
+struct WorkQueue {
+    /// At most one preview per source, the newest, in arrival order.
+    pending: Vec<SpeechChunk>,
+    /// Start time of the last finished phrase per source; previews of it (or earlier) are stale.
+    last_final_start: HashMap<Source, i64>,
+}
+
+impl WorkQueue {
+    /// Blocks until there is work. Returns `None` once the finished-phrase channel has closed.
+    fn next(&mut self, finals: &Receiver<SpeechChunk>, previews: &Receiver<SpeechChunk>, allow_previews: bool) -> Option<Job> {
+        let mut previews_open = true;
+        loop {
+            match finals.try_recv() {
+                Ok(chunk) => return Some(self.finish(chunk)),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {}
+            }
+            for preview in previews.try_iter() {
+                self.stash(preview);
+            }
+            if allow_previews && !self.pending.is_empty() {
+                return Some(Job::Preview(self.pending.remove(0)));
+            }
+            if !previews_open {
+                return finals.recv().ok().map(|chunk| self.finish(chunk));
+            }
+            select! {
+                recv(finals) -> msg => match msg {
+                    Ok(chunk) => return Some(self.finish(chunk)),
+                    Err(_) => return None,
+                },
+                recv(previews) -> msg => match msg {
+                    Ok(preview) => self.stash(preview),
+                    Err(_) => previews_open = false,
+                },
+            }
+        }
+    }
+
+    fn finish(&mut self, chunk: SpeechChunk) -> Job {
+        self.last_final_start.insert(chunk.source, chunk.start_ms);
+        self.pending.retain(|p| p.source != chunk.source);
+        Job::Final(chunk)
+    }
+
+    fn stash(&mut self, preview: SpeechChunk) {
+        let finished = self.last_final_start.get(&preview.source).is_some_and(|&t| preview.start_ms <= t);
+        if finished {
+            return;
+        }
+        match self.pending.iter_mut().find(|p| p.source == preview.source) {
+            Some(slot) => *slot = preview,
+            None => self.pending.push(preview),
+        }
     }
 }
 
@@ -167,6 +241,11 @@ impl SourceProcessor {
     pub fn flush(&mut self) -> Option<SpeechChunk> {
         self.chunker.flush()
     }
+
+    /// A snapshot of the phrase still being spoken, for a live preview (see `Chunker::preview`).
+    pub fn preview(&mut self) -> Option<SpeechChunk> {
+        self.chunker.preview()
+    }
 }
 
 pub struct Pipeline {
@@ -184,6 +263,7 @@ impl Pipeline {
         let paused = Arc::new(AtomicBool::new(false));
         let (chunk_tx, chunk_rx) = unbounded::<SpeechChunk>();
         let (warn_tx, warn_rx) = unbounded::<String>();
+        let (preview_tx, preview_rx) = unbounded::<SpeechChunk>();
 
         let mut processors = Vec::new();
         let mut started = 0;
@@ -192,10 +272,11 @@ impl Pipeline {
             let (raw_tx, raw_rx) = unbounded::<RawAudio>();
             let detector = (deps.detector_factory)()?;
             let out = chunk_tx.clone();
+            let previews = preview_tx.clone();
             processors.push(
                 std::thread::Builder::new()
                     .name(format!("audio-{}", source.as_str()))
-                    .spawn(move || process_source(source, raw_rx, detector, out))?,
+                    .spawn(move || process_source(source, raw_rx, detector, out, previews))?,
             );
             let ctx = SourceContext { tx: raw_tx, clock, paused: paused.clone(), warnings: warn_tx.clone() };
             match src.start(ctx) {
@@ -204,6 +285,7 @@ impl Pipeline {
             }
         }
         drop(chunk_tx);
+        drop(preview_tx);
         drop(warn_tx);
 
         if started == 0 {
@@ -219,7 +301,7 @@ impl Pipeline {
         let (store, transcriber) = (deps.store, deps.transcriber);
         let worker = std::thread::Builder::new()
             .name("transcribe".into())
-            .spawn(move || transcribe_worker(session_id, clock, chunk_rx, transcriber, store, worker_sink))?;
+            .spawn(move || transcribe_worker(session_id, clock, chunk_rx, preview_rx, transcriber, store, worker_sink))?;
         let warn_forwarder = std::thread::Builder::new().name("capture-warnings".into()).spawn(move || {
             for message in warn_rx {
                 warn_sink.on_warning(&message);
@@ -258,13 +340,22 @@ impl Pipeline {
     }
 }
 
-fn process_source(source: Source, rx: Receiver<RawAudio>, mut detector: Box<dyn SpeechDetector>, out: Sender<SpeechChunk>) {
+fn process_source(
+    source: Source,
+    rx: Receiver<RawAudio>,
+    mut detector: Box<dyn SpeechDetector>,
+    out: Sender<SpeechChunk>,
+    previews: Sender<SpeechChunk>,
+) {
     let mut processor = SourceProcessor::new(source);
     loop {
         match rx.recv_timeout(IDLE_FLUSH) {
             Ok(pkt) => {
                 for chunk in processor.push(&pkt, detector.as_mut()) {
                     let _ = out.send(chunk);
+                }
+                if let Some(preview) = processor.preview() {
+                    let _ = previews.send(preview);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -286,13 +377,22 @@ fn transcribe_worker(
     session_id: i64,
     clock: SessionClock,
     rx: Receiver<SpeechChunk>,
+    preview_rx: Receiver<SpeechChunk>,
     transcriber: Arc<Mutex<dyn Transcriber>>,
     store: Arc<Mutex<Store>>,
     sink: Arc<dyn PipelineSink>,
 ) {
     let mut echoes = EchoDeduper::default();
     let mut lag = LagTracker::default();
-    for chunk in rx.iter() {
+    let mut queue = WorkQueue::default();
+    while let Some(job) = queue.next(&rx, &preview_rx, !lag.is_behind()) {
+        let chunk = match job {
+            Job::Final(chunk) => chunk,
+            Job::Preview(chunk) => {
+                transcribe_preview(session_id, &chunk, &transcriber, sink.as_ref());
+                continue;
+            }
+        };
         let chunk_ms = (chunk.samples.len() / 16) as i64;
         let lag_ms = clock.now_ms() - (chunk.start_ms + chunk_ms);
         if let Some(message) = lag.observe(lag_ms) {
@@ -348,6 +448,23 @@ fn transcribe_worker(
                 Err(e) => sink.on_warning(&format!("Could not save transcript: {e:#}")),
             }
         }
+    }
+}
+
+/// Transcribes a phrase in progress and shows it. Nothing is saved; failures are silent because the finished phrase reports them.
+fn transcribe_preview(session_id: i64, chunk: &SpeechChunk, transcriber: &Mutex<dyn Transcriber>, sink: &dyn PipelineSink) {
+    let Ok(raw) = lock(transcriber).transcribe(&chunk.samples) else {
+        return;
+    };
+    let text = raw
+        .iter()
+        .filter(|r| r.no_speech_prob <= NO_SPEECH_MAX && !is_hallucination(&r.text))
+        .map(|r| r.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !text.is_empty() {
+        sink.on_preview(&Preview { session_id, source: chunk.source, start_ms: chunk.start_ms, text });
     }
 }
 
@@ -428,6 +545,100 @@ mod tests {
         assert!((499..=501).contains(&chunks[1].start_ms), "start {}", chunks[1].start_ms);
     }
 
+    #[test]
+    fn processor_offers_previews_while_speech_continues() {
+        let mut p = SourceProcessor::new(Source::Them);
+        let mut det = EnergyDetector;
+        let mut previews = Vec::new();
+        for pkt in tone_packets(Source::Them, 48_000, 2, &[(0.2, 0.0), (2.5, 0.3)], 0.0) {
+            p.push(&pkt, &mut det);
+            previews.extend(p.preview());
+        }
+        assert_eq!(previews.len(), 2, "one preview per second of speech");
+        assert!(previews.iter().all(|c| c.start_ms == previews[0].start_ms), "both preview the same open phrase");
+        assert!(previews[1].samples.len() > previews[0].samples.len());
+    }
+
+    fn chunk(source: Source, start_ms: i64, len: usize) -> SpeechChunk {
+        SpeechChunk { source, start_ms, samples: vec![0.1; len] }
+    }
+
+    #[test]
+    fn finished_phrases_are_handled_before_previews() {
+        let (ftx, frx) = unbounded();
+        let (ptx, prx) = unbounded();
+        ptx.send(chunk(Source::Them, 0, 16_000)).unwrap();
+        ftx.send(chunk(Source::Me, 5_000, 16_000)).unwrap();
+        let mut q = WorkQueue::default();
+        assert!(matches!(q.next(&frx, &prx, true), Some(Job::Final(c)) if c.source == Source::Me));
+        assert!(matches!(q.next(&frx, &prx, true), Some(Job::Preview(c)) if c.source == Source::Them));
+    }
+
+    #[test]
+    fn only_the_newest_preview_per_speaker_is_kept() {
+        let (ftx, frx) = unbounded::<SpeechChunk>();
+        let (ptx, prx) = unbounded();
+        ptx.send(chunk(Source::Them, 0, 16_000)).unwrap();
+        ptx.send(chunk(Source::Them, 0, 32_000)).unwrap();
+        let mut q = WorkQueue::default();
+        assert!(matches!(q.next(&frx, &prx, true), Some(Job::Preview(c)) if c.samples.len() == 32_000));
+        drop(ftx);
+        assert!(q.next(&frx, &prx, true).is_none(), "the older preview was discarded");
+    }
+
+    #[test]
+    fn previews_wait_while_transcription_is_behind() {
+        let (ftx, frx) = unbounded();
+        let (ptx, prx) = unbounded();
+        ptx.send(chunk(Source::Them, 0, 16_000)).unwrap();
+        ftx.send(chunk(Source::Me, 9_000, 16_000)).unwrap();
+        let mut q = WorkQueue::default();
+        assert!(matches!(q.next(&frx, &prx, false), Some(Job::Final(_))));
+        drop(ftx);
+        assert!(q.next(&frx, &prx, false).is_none());
+    }
+
+    #[test]
+    fn a_preview_of_an_already_finished_phrase_is_dropped() {
+        let (ftx, frx) = unbounded();
+        let (ptx, prx) = unbounded();
+        ftx.send(chunk(Source::Them, 0, 16_000)).unwrap();
+        ptx.send(chunk(Source::Them, 0, 16_000)).unwrap();
+        ptx.send(chunk(Source::Me, 3_000, 16_000)).unwrap();
+        let mut q = WorkQueue::default();
+        assert!(matches!(q.next(&frx, &prx, true), Some(Job::Final(c)) if c.source == Source::Them));
+        assert!(matches!(q.next(&frx, &prx, true), Some(Job::Preview(c)) if c.source == Source::Me));
+    }
+
+    #[test]
+    fn a_preview_is_shown_but_not_saved() {
+        let (store, id, sink) = setup();
+        let t: Arc<Mutex<dyn Transcriber>> = Arc::new(Mutex::new(FakeTranscriber { text: "so the plan is".into() }));
+        transcribe_preview(id, &chunk(Source::Them, 2_000, 16_000), &t, sink.as_ref());
+        let previews = sink.previews.lock().unwrap().clone();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0], Preview { session_id: id, source: Source::Them, start_ms: 2_000, text: "so the plan is".into() });
+        assert!(store.lock().unwrap().segments(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hallucinated_previews_are_not_shown() {
+        let (_store, id, sink) = setup();
+        let t: Arc<Mutex<dyn Transcriber>> = Arc::new(Mutex::new(FakeTranscriber { text: "Thanks for watching!".into() }));
+        transcribe_preview(id, &chunk(Source::Them, 0, 16_000), &t, sink.as_ref());
+        assert!(sink.previews.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lag_tracker_exposes_whether_it_is_behind() {
+        let mut lag = LagTracker::default();
+        assert!(!lag.is_behind());
+        lag.observe(15_000);
+        assert!(lag.is_behind());
+        lag.observe(1_000);
+        assert!(!lag.is_behind());
+    }
+
     struct ScriptedSource {
         source: Source,
         packets: Vec<RawAudio>,
@@ -483,6 +694,7 @@ mod tests {
         segments: Mutex<Vec<Segment>>,
         removed: Mutex<Vec<i64>>,
         warnings: Mutex<Vec<String>>,
+        previews: Mutex<Vec<Preview>>,
     }
     impl PipelineSink for MemorySink {
         fn on_segment(&self, s: &Segment) {
@@ -493,6 +705,9 @@ mod tests {
         }
         fn on_warning(&self, m: &str) {
             self.warnings.lock().unwrap().push(m.to_string());
+        }
+        fn on_preview(&self, p: &Preview) {
+            self.previews.lock().unwrap().push(p.clone());
         }
     }
 
