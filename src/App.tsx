@@ -5,7 +5,7 @@ import { SessionControls } from "./components/SessionControls";
 import { SessionList } from "./components/SessionList";
 import { TranscriptView } from "./components/TranscriptView";
 import { api, events } from "./lib/api";
-import { mergeSegment, removeSegments } from "./lib/transcript";
+import { applyPreview, clearPreview, mergeSegment, previewLines, removeSegments, type Previews } from "./lib/transcript";
 import type { Mode, ModelStatus, RecordingState, Segment, Session } from "./lib/types";
 
 export default function App() {
@@ -13,6 +13,7 @@ export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [segments, setSegments] = useState<Segment[]>([]);
+  const [previews, setPreviews] = useState<Previews>({});
   const [recording, setRecording] = useState<RecordingState>({ session_id: null, paused: false });
   const [busy, setBusy] = useState<"starting" | "stopping" | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
@@ -32,10 +33,18 @@ export default function App() {
   useEffect(() => {
     const subscriptions = [
       events.onSegment((seg) => {
-        if (seg.session_id === selectedRef.current) setSegments((list) => mergeSegment(list, seg));
+        if (seg.session_id !== selectedRef.current) return;
+        setSegments((list) => mergeSegment(list, seg));
+        setPreviews((p) => clearPreview(p, seg.source));
+      }),
+      events.onPreview((preview) => {
+        if (preview.session_id === selectedRef.current) setPreviews((p) => applyPreview(p, preview));
       }),
       events.onSegmentsRemoved((ids) => setSegments((list) => removeSegments(list, ids))),
-      events.onRecordingState(setRecording),
+      events.onRecordingState((state) => {
+        setRecording(state);
+        if (state.session_id === null) setPreviews({});
+      }),
       events.onWarning(setWarning),
     ];
     return () => {
@@ -44,6 +53,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setPreviews({});
     if (selectedId === null) {
       setSegments([]);
       return;
@@ -122,7 +132,7 @@ export default function App() {
       )}
       <main>
         <SessionList sessions={sessions} selectedId={selectedId} liveId={recording.session_id} onSelect={setSelectedId} />
-        <TranscriptView segments={segments} live={selectedId !== null && selectedId === recording.session_id} />
+        <TranscriptView segments={segments} previews={previewLines(previews)} live={selectedId !== null && selectedId === recording.session_id} />
       </main>
     </div>
   );

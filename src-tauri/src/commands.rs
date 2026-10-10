@@ -11,7 +11,7 @@ use cluely_core::lock;
 use cluely_core::models::{self, WHISPER_MODEL};
 use cluely_core::pipeline::{AudioSource, Pipeline, PipelineDeps, PipelineSink};
 use cluely_core::transcribe::{Transcriber, WhisperTranscriber};
-use cluely_core::types::{now_ms, Mode, Segment, Session, Source};
+use cluely_core::types::{now_ms, Mode, Preview, Segment, Session, Source};
 use cluely_core::vad::{SileroDetector, SpeechDetector};
 
 use crate::state::{ActiveSession, AppState};
@@ -53,6 +53,10 @@ impl PipelineSink for TauriSink {
     fn on_warning(&self, message: &str) {
         log::warn!("{message}");
         let _ = self.app.emit("capture_warning", message);
+    }
+
+    fn on_preview(&self, preview: &Preview) {
+        let _ = self.app.emit("partial", preview);
     }
 }
 
