@@ -1,0 +1,25 @@
+[package]
+name = "cluely-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+crossbeam-channel = "0.5"
+log = "0.4"
+reqwest = { version = "0.13", features = ["blocking"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+strsim = "0.11"
+voice_activity_detector = "0.2.1"
+whisper-rs = "0.16"
+
+[dev-dependencies]
+hound = "3.5"
+tempfile = "3"

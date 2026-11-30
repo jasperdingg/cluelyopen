@@ -1,0 +1,5 @@
+[env]
+# whisper-rs-sys generates its bindings with bindgen, which loads libclang from LLVM.
+LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+# Compile CUDA kernels only for the RTX 4060 (Ada, compute capability 8.9) to keep build times down.
+CMAKE_CUDA_ARCHITECTURES = "89"
