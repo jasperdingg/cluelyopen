@@ -1,51 +1,129 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
 import "./App.css";
+import { ModelSetup } from "./components/ModelSetup";
+import { SessionControls } from "./components/SessionControls";
+import { SessionList } from "./components/SessionList";
+import { TranscriptView } from "./components/TranscriptView";
+import { api, events } from "./lib/api";
+import { mergeSegment, removeSegments } from "./lib/transcript";
+import type { Mode, ModelStatus, RecordingState, Segment, Session } from "./lib/types";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+export default function App() {
+  const [model, setModel] = useState<ModelStatus | null>(null);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [segments, setSegments] = useState<Segment[]>([]);
+  const [recording, setRecording] = useState<RecordingState>({ session_id: null, paused: false });
+  const [busy, setBusy] = useState<"starting" | "stopping" | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const selectedRef = useRef<number | null>(null);
+  selectedRef.current = selectedId;
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+  useEffect(() => {
+    api.modelStatus().then(setModel).catch((e) => setError(String(e)));
+    api.listSessions().then(setSessions).catch((e) => setError(String(e)));
+    api.recordingState().then((r) => {
+      setRecording(r);
+      if (r.session_id !== null) setSelectedId(r.session_id);
+    });
+  }, []);
+
+  useEffect(() => {
+    const subscriptions = [
+      events.onSegment((seg) => {
+        if (seg.session_id === selectedRef.current) setSegments((list) => mergeSegment(list, seg));
+      }),
+      events.onSegmentsRemoved((ids) => setSegments((list) => removeSegments(list, ids))),
+      events.onRecordingState(setRecording),
+      events.onWarning(setWarning),
+    ];
+    return () => {
+      subscriptions.forEach((p) => p.then((unlisten) => unlisten()));
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedId === null) {
+      setSegments([]);
+      return;
+    }
+    const id = selectedId;
+    api
+      .getSegments(id)
+      // Keep any live segments that arrived while loading.
+      .then((loaded) => setSegments((current) => current.filter((s) => s.session_id === id).reduce(mergeSegment, loaded)))
+      .catch((e) => setError(String(e)));
+  }, [selectedId]);
+
+  async function start(mode: Mode, inPerson: boolean) {
+    setError(null);
+    setWarning(null);
+    setBusy("starting");
+    try {
+      const session = await api.startSession(mode, inPerson);
+      setSessions((list) => [session, ...list]);
+      setSegments([]);
+      setSelectedId(session.id);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function stop() {
+    setBusy("stopping");
+    try {
+      await api.stopSession();
+      setSessions(await api.listSessions());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function run(action: () => Promise<void>) {
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  if (!model) return null;
+  if (!model.installed) {
+    return <ModelSetup status={model} onInstalled={() => api.modelStatus().then(setModel)} />;
   }
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
+    <div className="app">
+      <header>
+        <h1>cluelyopen</h1>
+        <SessionControls
+          recording={recording}
+          busy={busy}
+          onStart={start}
+          onPause={() => run(api.pauseSession)}
+          onResume={() => run(api.resumeSession)}
+          onStop={stop}
         />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+      </header>
+      {warning && (
+        <div className="banner warn" onClick={() => setWarning(null)}>
+          {warning}
+        </div>
+      )}
+      {error && (
+        <div className="banner error" onClick={() => setError(null)}>
+          {error}
+        </div>
+      )}
+      <main>
+        <SessionList sessions={sessions} selectedId={selectedId} liveId={recording.session_id} onSelect={setSelectedId} />
+        <TranscriptView segments={segments} live={selectedId !== null && selectedId === recording.session_id} />
+      </main>
+    </div>
   );
 }
-
-export default App;
