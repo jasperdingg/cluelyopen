@@ -34,3 +34,11 @@ export interface ModelProgress {
   downloaded: number;
   total: number;
 }
+
+/** A live, unsaved transcription of a phrase still being spoken. */
+export interface Preview {
+  session_id: number;
+  source: Source;
+  start_ms: number;
+  text: string;
+}

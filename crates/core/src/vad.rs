@@ -10,6 +10,9 @@ use crate::types::Source;
 pub const FRAME: usize = 512;
 pub const FRAME_MS: u64 = 32;
 
+/// A live preview of the open phrase is offered after this much speech, and again after each further stretch of new audio.
+pub const PREVIEW_EVERY_MS: u64 = 1_000;
+
 /// Scores one FRAME of 16 kHz mono audio with the probability that it contains speech.
 pub trait SpeechDetector: Send {
     fn speech_prob(&mut self, frame: &[f32]) -> f32;
@@ -78,6 +81,8 @@ struct Building {
     samples: Vec<f32>,
     speech_frames: usize,
     silent_run: usize,
+    /// Length of `samples` when the last preview was taken.
+    previewed_len: usize,
 }
 
 /// Groups VAD-scored frames into chunks that each hold one phrase (or at most `max_chunk_ms` of speech).
@@ -108,7 +113,7 @@ impl Chunker {
             let start = self.pre_roll.front().map_or(start_ms, |(t, _)| *t);
             let mut samples: Vec<f32> = self.pre_roll.drain(..).flat_map(|(_, f)| f).collect();
             samples.extend_from_slice(frame);
-            self.current = Some(Building { start_ms: start, samples, speech_frames: 1, silent_run: 0 });
+            self.current = Some(Building { start_ms: start, samples, speech_frames: 1, silent_run: 0, previewed_len: 0 });
         } else {
             let silence_frames = self.silence_frames();
             let cur = self.current.as_mut().expect("checked above");
@@ -131,6 +136,18 @@ impl Chunker {
             return self.finish(done);
         }
         None
+    }
+
+    /// A copy of the phrase still being spoken, for a live preview. Offered once there is
+    /// `PREVIEW_EVERY_MS` of speech, then again after each further `PREVIEW_EVERY_MS` of audio.
+    pub fn preview(&mut self) -> Option<SpeechChunk> {
+        let every = (PREVIEW_EVERY_MS * 16) as usize;
+        let cur = self.current.as_mut()?;
+        if (cur.speech_frames as u64) * FRAME_MS < PREVIEW_EVERY_MS || cur.samples.len() - cur.previewed_len < every {
+            return None;
+        }
+        cur.previewed_len = cur.samples.len();
+        Some(SpeechChunk { source: self.source, start_ms: cur.start_ms, samples: cur.samples.clone() })
     }
 
     /// Closes the open chunk, if any (end of stream, pause, or a gap in the audio).
@@ -231,6 +248,32 @@ mod tests {
         let chunk = c.flush().expect("open chunk");
         assert_eq!(chunk.samples.len(), (3 + 20) * FRAME);
         assert!(c.flush().is_none());
+    }
+
+    #[test]
+    fn no_preview_without_an_open_chunk_or_before_one_second_of_speech() {
+        let mut c = chunker();
+        assert!(c.preview().is_none());
+        feed(&mut c, &probs(&[(3, 0.0), (20, 0.9)])); // 640 ms of speech
+        assert!(c.preview().is_none());
+    }
+
+    #[test]
+    fn preview_returns_the_open_phrase_once_per_second_of_new_audio() {
+        let mut c = chunker();
+        feed(&mut c, &probs(&[(3, 0.0), (32, 0.9)])); // 1024 ms of speech
+        let first = c.preview().expect("preview after 1 s of speech");
+        assert_eq!(first.start_ms, 0);
+        assert_eq!(first.samples.len(), (3 + 32) * FRAME);
+        assert!(c.preview().is_none(), "nothing new yet");
+
+        for i in 0..31 {
+            c.push(&vec![0.0; FRAME], 0.9, (35 + i) * FRAME_MS as i64);
+        }
+        assert!(c.preview().is_none(), "less than 1 s of new audio");
+        c.push(&vec![0.0; FRAME], 0.9, 66 * FRAME_MS as i64);
+        let second = c.preview().expect("second preview");
+        assert_eq!(second.samples.len(), (3 + 32 + 32) * FRAME);
     }
 
     fn load_fixture(name: &str) -> Vec<f32> {

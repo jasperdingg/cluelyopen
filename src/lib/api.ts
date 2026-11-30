@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Mode, ModelProgress, ModelStatus, RecordingState, Segment, Session } from "./types";
+import type { Mode, ModelProgress, ModelStatus, Preview, RecordingState, Segment, Session } from "./types";
 
 export const api = {
   modelStatus: () => invoke<ModelStatus>("model_status"),
@@ -19,5 +19,6 @@ export const events = {
   onSegmentsRemoved: (cb: (ids: number[]) => void) => listen<number[]>("segments_removed", (e) => cb(e.payload)),
   onRecordingState: (cb: (s: RecordingState) => void) => listen<RecordingState>("recording_state", (e) => cb(e.payload)),
   onWarning: (cb: (m: string) => void) => listen<string>("capture_warning", (e) => cb(e.payload)),
+  onPreview: (cb: (p: Preview) => void) => listen<Preview>("partial", (e) => cb(e.payload)),
   onModelProgress: (cb: (p: ModelProgress) => void) => listen<ModelProgress>("model_progress", (e) => cb(e.payload)),
 };

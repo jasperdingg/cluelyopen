@@ -205,6 +205,12 @@ main {
   color: var(--room);
 }
 
+/* Phrase still being spoken: shown live, replaced by the finished line. */
+.line.preview .text {
+  color: var(--muted);
+  font-style: italic;
+}
+
 .setup {
   max-width: 480px;
   margin: 15vh auto;

@@ -72,10 +72,12 @@ fn supervise(source: Source, ctx: SourceContext, first: OpenStream, stop: Arc<At
         }
         match open_stream(source, &ctx) {
             Ok(stream) => {
+                log::info!("{} capture (re)opened", source.as_str());
                 current = Some(stream);
                 reported_missing = false;
             }
             Err(e) => {
+                log::warn!("{} capture reopen failed: {e:#}", source.as_str());
                 if !reported_missing {
                     let _ = ctx.warnings.send(format!("{} unavailable: {e:#}. Retrying…", source.label()));
                     reported_missing = true;
