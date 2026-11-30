@@ -1,5 +1,8 @@
 //! Core logic for cluelyopen: audio capture, transcription and storage.
 
+pub mod store;
+pub mod types;
+
 use std::sync::{Mutex, MutexGuard};
 
 /// Locks a mutex, recovering the data if a previous holder panicked.
